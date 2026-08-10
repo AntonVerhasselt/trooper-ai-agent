@@ -14,10 +14,20 @@ Load this skill before querying Trooper databases.
 ## Rules
 
 1. Read `/workspace/db/README.md` and the relevant `mongo/` or `mssql/` notes first.
-2. Prefer the typed `query_mongo_readonly` / `query_mssql_readonly` tools for simple lookups.
-3. Use the sandbox only for multi-step exploration scripts when tools are not enough.
-4. Never attempt writes, updates, deletes, or DDL.
+2. Prefer the typed `query_mongo_readonly` / `query_mssql_readonly` tools for
+   lookups and exploration. These run in the app runtime and work even when the
+   sandbox has no Node (local just-bash fallback).
+3. Check `/workspace/scripts/.sandbox-capabilities.json` before relying on
+   sandbox scripts:
+   - If `"node": false`, **do not** run `node ...` scripts. Discover schema via
+     tools instead, e.g. MSSQL:
+     `SELECT TOP(50) TABLE_SCHEMA, TABLE_NAME, TABLE_TYPE FROM INFORMATION_SCHEMA.TABLES`
+     and column descriptions from `INFORMATION_SCHEMA.COLUMNS`.
+   - If `"node": true`, you may use sandbox scripts under `/workspace/scripts/`
+     (see `README.md` there) for aggregations and multi-step research.
+4. Never attempt writes, updates, deletes, or DDL — access is read-only.
 5. Minimize PII in tool outputs — return ids and the fields needed to answer.
+6. Verify table/collection names with discovery queries before guessing.
 
 ## TODO
 
