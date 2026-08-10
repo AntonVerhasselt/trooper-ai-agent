@@ -8,28 +8,31 @@ Load this skill before querying Trooper databases.
 
 ## Sources of truth
 
-- Live schema notes are seeded into the sandbox at `/workspace/db/`.
-- Keep those files updated when models or tables change (see `plan.md`).
+Read these sandbox files first (under `/workspace/db/`):
+
+| File | When |
+|------|------|
+| `README.md` | Start here |
+| `mssql/OVERVIEW.md` | Tables, joins, columns |
+| `mssql/ENUMS.md` | Status / platform / source codes |
+| `mssql/SHOP-PERFORMANCE.md` | Shop metrics, Bol recipes |
+| `mongo/OVERVIEW.md` | Crowdselling collections |
 
 ## Rules
 
-1. Read `/workspace/db/README.md` and the relevant `mongo/` or `mssql/` notes first.
-2. Prefer the typed `query_mongo_readonly` / `query_mssql_readonly` tools for
-   lookups and exploration. These run in the app runtime and work even when the
-   sandbox has no Node (local just-bash fallback).
-3. Check `/workspace/scripts/.sandbox-capabilities.json` before relying on
-   sandbox scripts:
-   - If `"node": false`, **do not** run `node ...` scripts. Discover schema via
-     tools instead, e.g. MSSQL:
-     `SELECT TOP(50) TABLE_SCHEMA, TABLE_NAME, TABLE_TYPE FROM INFORMATION_SCHEMA.TABLES`
-     and column descriptions from `INFORMATION_SCHEMA.COLUMNS`.
-   - If `"node": true`, you may use sandbox scripts under `/workspace/scripts/`
-     (see `README.md` there) for aggregations and multi-step research.
-4. Never attempt writes, updates, deletes, or DDL — access is read-only.
-5. Minimize PII in tool outputs — return ids and the fields needed to answer.
-6. Verify table/collection names with discovery queries before guessing.
-
-## TODO
-
-Replace the placeholder files under `agent/sandbox/workspace/db/` with real
-collection/table maps from Trooper's Mongoose models and MSSQL schema.
+1. Read the relevant notes above before querying.
+2. Prefer `query_mongo_readonly` / `query_mssql_readonly` tools.
+3. Check `/workspace/scripts/.sandbox-capabilities.json` before `node` scripts:
+   - `"node": false` → use typed tools only.
+   - `"node": true` → sandbox scripts under `/workspace/scripts/` are OK.
+4. Never attempt writes, updates, deletes, or DDL.
+5. Minimize PII in outputs.
+6. Verify names via `INFORMATION_SCHEMA` / collection listing if unsure.
+7. MSSQL hygiene:
+   - Always `TOP (n)` + shop/date filters on large tables.
+   - Never `SELECT *` on `Transactions` / `TroopRequests`.
+   - Shop path: `Transactions → TroopRequests → Campaigns → Shops`.
+   - Non-rejected performance: `Status <> 2` (Rejected = 2).
+   - Bol: `MarketingPlatform = 8` (see `ENUMS.md`).
+   - State whether you used `RegistrationDateTime` (sales) or
+     `TroopRequests.CreateDateTime` (traffic).

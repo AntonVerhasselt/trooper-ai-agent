@@ -63,19 +63,23 @@ export default defineSandbox({
     docker: { image: "ghcr.io/vercel/eve:latest" },
   }),
 
-  revalidationKey: () => "db-scripts-v3-doc-aligned",
+  revalidationKey: () => "db-scripts-v4-exit0-probe",
 
   async bootstrap({ use }) {
     // Template-scoped: only filesystem state carries into later sessions.
     // Network policy set here would NOT stick — configure it in onSession.
+    //
+    // IMPORTANT: eve's bootstrap wrapper throws if sandbox.run exits with
+    // code 1 — probes must always exit 0 and report status via stdout.
     const sandbox = await use();
 
     const probe = await sandbox.run({
-      command: "command -v npm && command -v node",
+      command:
+        'if command -v npm >/dev/null 2>&1 && command -v node >/dev/null 2>&1; then echo HAS_NODE; else echo NO_NODE; fi',
     });
+    const hasNode = (probe.stdout ?? "").includes("HAS_NODE");
 
-    if (probe.exitCode !== 0) {
-      // just-bash (or any backend without Node): don't fail the template.
+    if (!hasNode) {
       await sandbox.writeTextFile({
         path: "scripts/.sandbox-capabilities.json",
         content: `${JSON.stringify(
@@ -91,18 +95,37 @@ export default defineSandbox({
       return;
     }
 
+    // npm install can fail with exit 1 — wrap so bootstrap doesn't abort the
+    // whole sandbox when install is flaky; surface status in capabilities.
     const result = await sandbox.run({
-      command: "cd /workspace/scripts && npm install --no-audit --no-fund",
+      command:
+        "cd /workspace/scripts && npm install --no-audit --no-fund; echo INSTALL_EXIT:$?",
     });
-    if (result.exitCode !== 0) {
-      throw new Error(
-        `sandbox bootstrap: npm install failed\n${result.stderr}`,
-      );
+    const installOk = (result.stdout ?? "").includes("INSTALL_EXIT:0");
+    if (!installOk) {
+      await sandbox.writeTextFile({
+        path: "scripts/.sandbox-capabilities.json",
+        content: `${JSON.stringify(
+          {
+            node: true,
+            npm: true,
+            depsInstalled: false,
+            note: `npm install failed:\n${result.stderr ?? result.stdout ?? ""}`,
+          },
+          null,
+          2,
+        )}\n`,
+      });
+      return;
     }
 
     await sandbox.writeTextFile({
       path: "scripts/.sandbox-capabilities.json",
-      content: `${JSON.stringify({ node: true, npm: true }, null, 2)}\n`,
+      content: `${JSON.stringify(
+        { node: true, npm: true, depsInstalled: true },
+        null,
+        2,
+      )}\n`,
     });
   },
 

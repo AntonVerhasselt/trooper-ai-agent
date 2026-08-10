@@ -1,0 +1,5 @@
+{
+  "node": false,
+  "npm": false,
+  "note": "Default until bootstrap runs. Use query_mongo_readonly / query_mssql_readonly. For sandbox node scripts, install Docker Desktop or pin backend: vercel()."
+}

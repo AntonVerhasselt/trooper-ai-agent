@@ -16,9 +16,58 @@ export type ReadonlyQueryResult = {
   truncated: boolean;
 };
 
-const QUERY_TIMEOUT_MS = 15_000;
+const MONGO_QUERY_TIMEOUT_MS = 15_000;
+const MSSQL_QUERY_TIMEOUT_MS = 60_000;
 const MONGO_MAX_LIMIT = 50;
 const MSSQL_MAX_LIMIT = 200;
+
+/** Normalize one cell so eve's tool layer can JSON-serialize the result. */
+function cellToJson(value: unknown): unknown {
+  if (value === null || value === undefined) return value;
+  if (typeof value === "string" || typeof value === "boolean") return value;
+  if (typeof value === "bigint") return value.toString();
+  if (typeof value === "number") {
+    return Number.isFinite(value) ? value : String(value);
+  }
+  if (typeof Buffer !== "undefined" && Buffer.isBuffer(value)) {
+    return value.toString("base64");
+  }
+  if (typeof value === "object") {
+    // Date or date-like (tedious sometimes uses a non-instanceof Date).
+    if (
+      typeof (value as Date).toISOString === "function" &&
+      typeof (value as Date).getTime === "function"
+    ) {
+      const ms = (value as Date).getTime();
+      if (!Number.isNaN(ms)) return (value as Date).toISOString();
+    }
+    if (Array.isArray(value)) return value.map(cellToJson);
+    // Decimal / UniqueIdentifier / other driver objects → string if useful.
+    if (typeof (value as { toString?: unknown }).toString === "function") {
+      const asString = String(value);
+      if (asString !== "[object Object]") return asString;
+    }
+    const out: Record<string, unknown> = {};
+    for (const [key, nested] of Object.entries(
+      value as Record<string, unknown>,
+    )) {
+      out[key] = cellToJson(nested);
+    }
+    return out;
+  }
+  return String(value);
+}
+
+function rowsToJson(rows: unknown[]): unknown[] {
+  return rows.map((row) => {
+    if (row === null || typeof row !== "object") return cellToJson(row);
+    const out: Record<string, unknown> = {};
+    for (const key of Object.keys(row as Record<string, unknown>)) {
+      out[key] = cellToJson((row as Record<string, unknown>)[key]);
+    }
+    return out;
+  });
+}
 
 // ---------------------------------------------------------------------------
 // Mongo
@@ -105,7 +154,7 @@ export async function queryMongoReadonly(args: {
   let cursor = client
     .db(dbName)
     .collection(args.collection)
-    .find(filter, { projection, maxTimeMS: QUERY_TIMEOUT_MS })
+    .find(filter, { projection, maxTimeMS: MONGO_QUERY_TIMEOUT_MS })
     // Fetch one extra row to detect truncation.
     .limit(limit + 1);
   if (sort) {
@@ -115,7 +164,11 @@ export async function queryMongoReadonly(args: {
   const docs = await cursor.toArray();
   const truncated = docs.length > limit;
   const rows = truncated ? docs.slice(0, limit) : docs;
-  return { rows, rowCount: rows.length, truncated };
+  return {
+    rows: rowsToJson(rows),
+    rowCount: rows.length,
+    truncated,
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -142,14 +195,15 @@ function getMssqlConfig(): mssql.config {
     port: process.env.TROOPER_MSSQL_PORT
       ? Number(process.env.TROOPER_MSSQL_PORT)
       : 1433,
-    connectionTimeout: 10_000,
-    requestTimeout: QUERY_TIMEOUT_MS,
+    connectionTimeout: 15_000,
+    requestTimeout: MSSQL_QUERY_TIMEOUT_MS,
     options: {
       encrypt: true,
-      // Route to a read replica when the server supports it.
-      readOnlyIntent: true,
+      // Avoid ApplicationIntent=ReadOnly — on some Azure setups it routes
+      // poorly / hangs; DB user is already read-only.
+      readOnlyIntent: false,
     },
-    pool: { max: 4, min: 0, idleTimeoutMillis: 30_000 },
+    pool: { max: 2, min: 0, idleTimeoutMillis: 30_000 },
   };
 }
 
@@ -163,6 +217,38 @@ async function getTrooperMssql(): Promise<mssql.ConnectionPool> {
     });
   }
   return mssqlPool;
+}
+
+/** Drop a poisoned pool after cancel/timeout so the next call reconnects. */
+async function resetTrooperMssql(): Promise<void> {
+  const pending = mssqlPool;
+  mssqlPool = null;
+  if (!pending) return;
+  try {
+    const pool = await pending;
+    await pool.close();
+  } catch {
+    // ignore close errors
+  }
+}
+
+/**
+ * Inject TOP (n) into a simple SELECT so the server stops early.
+ * Leaves statements that already have TOP, and WITH/CTE queries, alone.
+ */
+function ensureSelectTop(sql: string, limit: number): string {
+  const scan = sqlScanText(sql);
+  if (/\bTOP\s*\(/i.test(scan) || /\bTOP\s+\d+/i.test(scan)) {
+    return sql;
+  }
+  if (!/^\s*select\b/i.test(sql)) {
+    return sql; // WITH ... SELECT — caller should add TOP themselves
+  }
+  return sql.replace(
+    /^(\s*select\s+)(distinct\s+)?/i,
+    (_m, selectKw: string, distinctKw = "") =>
+      `${selectKw}${distinctKw}TOP (${limit}) `,
+  );
 }
 
 /**
@@ -295,39 +381,24 @@ export async function queryMssqlReadonly(args: {
   assertSelectOnly(args.sql);
 
   const limit = Math.min(Math.max(args.limit, 1), MSSQL_MAX_LIMIT);
+  // Fetch one extra row (when we inject TOP) to detect truncation.
+  const sql = ensureSelectTop(args.sql, limit + 1);
   const pool = await getTrooperMssql();
 
-  // Stream rows and cancel the request once the cap is reached, so a
-  // SELECT without TOP(n) never materializes a huge result set in memory.
-  return new Promise<ReadonlyQueryResult>((resolve, reject) => {
-    const request = pool.request();
-    request.stream = true;
-
-    const rows: unknown[] = [];
-    let truncated = false;
-    let settled = false;
-
-    const finish = (error?: Error) => {
-      if (settled) return;
-      settled = true;
-      if (error && !truncated) {
-        reject(error);
-      } else {
-        resolve({ rows, rowCount: rows.length, truncated });
-      }
+  // Non-streaming query: stream+cancel was poisoning the connection pool and
+  // causing every subsequent request to hit the 15s/60s timeout.
+  try {
+    const result = await pool.request().query(sql);
+    const records: unknown[] = result.recordset ?? [];
+    const truncated = records.length > limit;
+    const rows = truncated ? records.slice(0, limit) : records;
+    return {
+      rows: rowsToJson(rows),
+      rowCount: rows.length,
+      truncated,
     };
-
-    request.on("row", (row: unknown) => {
-      if (rows.length < limit) {
-        rows.push(row);
-      } else {
-        truncated = true;
-        request.cancel(); // triggers `done` (or a cancel error we ignore)
-      }
-    });
-    request.on("error", (error: Error) => finish(error));
-    request.on("done", () => finish());
-
-    request.query(args.sql);
-  });
+  } catch (error) {
+    await resetTrooperMssql();
+    throw error;
+  }
 }
